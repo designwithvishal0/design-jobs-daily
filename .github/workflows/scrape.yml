@@ -2,7 +2,8 @@ name: Daily Design Jobs Scraper
 
 on:
   schedule:
-    - cron: '30 2 * * *'
+    - cron: '30 2 * * *'        # full run, paid Apify sources plus free ones
+    - cron: '15 5-23/3 * * *'   # free sources only, every 3 hours
   workflow_dispatch:
 
 permissions:
@@ -21,7 +22,7 @@ jobs:
       - name: Run scraper
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
-        run: node fetch-jobs.mjs --force
+        run: node fetch-jobs.mjs ${{ github.event.schedule == '15 5-23/3 * * *' && '--free' || '--force' }}
       - name: Commit results
         run: |
           git config user.name "github-actions[bot]"
