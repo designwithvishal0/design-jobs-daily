@@ -71,6 +71,62 @@ function fitsExperience(job) {
   return true; // unknown experience stays in
 }
 
+
+// ---- Free sources: plain fetch, no Apify token, safe to run every few hours ----
+const UA = { "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36" };
+const FREE_PLATFORMS = ["LinkedIn", "RemoteOK"];
+const unescapeHtml = t => (t || "").replace(/&amp;/g, "&").replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s+/g, " ").trim();
+
+// LinkedIn's public guest search returns a list of <li> job cards as HTML.
+export function parseLinkedInCards(html) {
+  return (html || "").split(/<li[\s>]/).slice(1).map(card => {
+    const pick = re => unescapeHtml((card.match(re) || [])[1]);
+    const id = pick(/urn:li:jobPosting:(\d+)/);
+    return id && {
+      title: pick(/base-search-card__title[^>]*>([^<]+)</),
+      company: pick(/base-search-card__subtitle[^>]*>\s*(?:<a[^>]*>)?([^<]+)</),
+      location: pick(/job-search-card__location[^>]*>([^<]+)</),
+      postedAt: pick(/datetime="([^"]+)"/),
+      url: `https://www.linkedin.com/jobs/view/${id}`,
+    };
+  }).filter(Boolean);
+}
+
+async function fetchLinkedIn() {
+  const out = [];
+  const searches = [
+    ["product designer", "location=India"], ["ui ux designer", "location=India"],
+    ["product designer", "location=Worldwide&f_WT=2"], ["ui ux designer", "location=Worldwide&f_WT=2"],
+  ];
+  for (const [kw, where] of searches) {
+    for (const start of [0, 25]) {
+      // f_TPR=r259200 is the last 3 days. ponytail: 2 pages per search; LinkedIn throttles after about 60 guest calls
+      const res = await fetch(`https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords=${encodeURIComponent(kw)}&${where}&f_TPR=r259200&sortBy=DD&start=${start}`, { headers: UA });
+      if (!res.ok) { log(`  LinkedIn ${kw} ${where} start ${start}: HTTP ${res.status}`); break; }
+      const cards = parseLinkedInCards(await res.text());
+      out.push(...cards.map(c => ({ ...c, experience: "See listing" })));
+      if (cards.length < 10) break;
+      await new Promise(r => setTimeout(r, 1500));
+    }
+  }
+  return out;
+}
+
+async function fetchRemoteOK() {
+  const res = await fetch("https://remoteok.com/api?tag=design", { headers: UA });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()).filter(j => j.position).map(j => ({
+    title: j.position, company: j.company, location: j.location || "Remote", url: j.url,
+    postedAt: j.date, tags: j.tags, description: j.description, experience: "See listing",
+    salary: j.salary_min ? `USD ${j.salary_min}-${j.salary_max}` : undefined,
+  }));
+}
+
+const FREE_SOURCES = [
+  { label: "LinkedIn", region: "India and remote", run: fetchLinkedIn },
+  { label: "RemoteOK", region: "Global", run: fetchRemoteOK },
+];
+
 async function startRun(actor, input) {
   const res = await fetch(
     `https://api.apify.com/v2/acts/${actor}/runs?token=${TOKEN}`,
@@ -120,6 +176,7 @@ function normalize(raw, region, platformOverride) {
     id: `${platform}_${Buffer.from(url||title+company).toString("base64").slice(0,12)}`,
     title, company, location, region, platform,
     postedTime: timeAgo(posted),
+    postedAt: posted && !isNaN(new Date(posted)) ? new Date(posted).toISOString() : null,
     experience: raw.seniority || raw.experience || raw.experienceText || "0-3 years",
     salary, url: link,
     description: (raw.description || raw.summary || raw.jobDescription || "").replace(/<[^>]*>/g,"").slice(0,240),
@@ -129,24 +186,42 @@ function normalize(raw, region, platformOverride) {
 }
 
 async function main() {
-  if (!TOKEN) throw new Error("APIFY_TOKEN env var not set");
-  log("Starting poll-based fetch...");
+  const freeOnly = process.argv.includes("--free");
+  if (!freeOnly && !TOKEN) throw new Error("APIFY_TOKEN env var not set");
+  log(freeOnly ? "Starting free sources only..." : "Starting poll-based fetch...");
   const all = [], seen = new Set();
+  const add = (raw, region, label) => {
+    const job = normalize(raw, region, label);
+    if (!job.url || !isDesignRole(job.title) || !fitsExperience(job)) return 0;
+    const key = job.url || job.title + job.company;
+    if (seen.has(key)) return 0;
+    seen.add(key); all.push(job); return 1;
+  };
 
-  for (const { label, region, actor, input } of SOURCES) {
+  if (freeOnly) {
+    // keep what the last full run found from the paid sources
+    const prev = JSON.parse(await fs.readFile(OUTPUT, "utf8").catch(() => '{"jobs":[]}'));
+    for (const job of prev.jobs || []) if (!FREE_PLATFORMS.includes(job.platform)) { seen.add(job.url); all.push(job); }
+  }
+
+  for (const { label, region, actor, input } of freeOnly ? [] : SOURCES) {
     try {
       log(`Starting source: ${label}`);
       const { runId, datasetId } = await startRun(actor, input);
       await pollRun(runId);
       const items = await getItems(datasetId);
       let added = 0;
-      for (const raw of items) {
-        const job = normalize(raw, region, label);
-        if (!job.url || !isDesignRole(job.title) || !fitsExperience(job)) continue;
-        const key = job.url || job.title + job.company;
-        if (seen.has(key)) continue;
-        seen.add(key); all.push(job); added++;
-      }
+      for (const raw of items) added += add(raw, region, label);
+      log(`Done: ${label} => ${added} jobs`);
+    } catch (e) {
+      log(`Error: ${label} => ${e.message}`);
+    }
+  }
+
+  for (const { label, region, run } of FREE_SOURCES) {
+    try {
+      let added = 0;
+      for (const raw of await run()) added += add(raw, region, label);
       log(`Done: ${label} => ${added} jobs`);
     } catch (e) {
       log(`Error: ${label} => ${e.message}`);
